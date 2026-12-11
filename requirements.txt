@@ -6,6 +6,11 @@ optax
 matplotlib
 seaborn
 pandas
+# IBM quantum hardware execution
+qiskit>=2.0
+qiskit-ibm-runtime>=0.40
+# Optional: only needed for the local 'aer' and 'fake_<device>' test backends
+qiskit-aer
 appdirs==1.4.4
 asttokens==3.0.1
 astunparse==1.6.3

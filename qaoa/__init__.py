@@ -1,6 +1,5 @@
 """
-QAOA-related modules: device management, circuit generators, execution and metrics.
-This package groups the quantum circuit and execution helpers used throughout experiments.
+QAOA-related modules for running pre-optimised QAOA circuits on IBM quantum hardware:
+Hamiltonian construction, gate-based Qiskit circuits, IBM backend handling and result processing.
+The PennyLane generator/device helpers are kept for the phase 2 simulator sampling.
 """
-
-

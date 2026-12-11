@@ -1,15 +1,22 @@
 """
-Convert reduced one- and two-body biological tensors into a PennyLane Ising-style Hamiltonian.
-Builds Pauli-Z and identity terms and returns coefficients, observables, and total qubit count.
+Convert reduced one- and two-body biological tensors into an Ising-style Hamiltonian.
+compute_ising_terms is framework-agnostic (used for the Qiskit / IBM hardware circuits);
+extract_ising_items wraps it into PennyLane observables (used by the simulator in phase 2).
 """
 
 import logging
-import pennylane as qml
 
-def extract_ising_items(h_flex, J_flex, logger: logging.Logger) -> tuple[list[float], list, int]:
+def compute_ising_terms(h_flex, J_flex) -> tuple[float, dict[int, float], dict[tuple[int, int], float], int]:
     """
-    Compiles the reduced classical PyRosetta tensors into a PennyLane Pauli-Z Hamiltonian,
-    incorporating the background thermodynamic offset.
+    Framework-agnostic Ising substitution of the reduced one- and two-body tensors.
+
+    Returns:
+        C_id:       constant (identity) offset
+        z_terms:    {k: C_k} coefficients of Z_k (near-zero terms dropped)
+        zz_terms:   {(k, l): C_kl} coefficients of Z_k Z_l with k < l (near-zero terms dropped)
+        num_qubits: total number of qubits
+    The same terms are used by the PennyLane simulator (extract_ising_items) and the
+    Qiskit hardware circuits (qaoa.hardware_circuits), so both run the identical cost layer.
     """
     seq_positions = sorted(list(h_flex.keys()))
 
@@ -43,8 +50,8 @@ def extract_ising_items(h_flex, J_flex, logger: logging.Logger) -> tuple[list[fl
             if k > l: k, l = l, k
             W_quadratic[(k, l)] += energy
 
-    coeffs = []
-    observables = []
+    z_terms: dict[int, float] = {}
+    zz_terms: dict[tuple[int, int], float] = {}
 
     # Full equation
     # Linear term:
@@ -63,10 +70,6 @@ def extract_ising_items(h_flex, J_flex, logger: logging.Logger) -> tuple[list[fl
 
     near_zero_value = lambda x: abs(x) < 1e-6 # helper function to avoid extra computation by near zero values aka. rounding issues
 
-    if not near_zero_value(C_id):
-        coeffs.append(C_id)
-        observables.append(qml.Identity(wires=0))
-
     # 3. Z and ZZ terms (Standard Ising Substitution)
     for k in range(num_qubits):
         C_k = -w_linear[k] / 2.0
@@ -78,13 +81,38 @@ def extract_ising_items(h_flex, J_flex, logger: logging.Logger) -> tuple[list[fl
 
         if near_zero_value(C_k): continue
 
-        coeffs.append(C_k)
-        observables.append(qml.PauliZ(wires=k))
+        z_terms[k] = C_k
 
     for (k, l), W_kl in W_quadratic.items():
         C_kl = W_kl / 4.0
         if near_zero_value(C_kl): continue
 
+        zz_terms[(k, l)] = C_kl
+
+    return C_id, z_terms, zz_terms, num_qubits
+
+
+def extract_ising_items(h_flex, J_flex, logger: logging.Logger) -> tuple[list[float], list, int]:
+    """
+    Compiles the reduced classical PyRosetta tensors into a PennyLane Pauli-Z Hamiltonian,
+    incorporating the background thermodynamic offset.
+    """
+    import pennylane as qml  # Imported lazily so the IBM hardware path does not require PennyLane
+
+    C_id, z_terms, zz_terms, num_qubits = compute_ising_terms(h_flex, J_flex)
+
+    coeffs = []
+    observables = []
+
+    if abs(C_id) >= 1e-6:
+        coeffs.append(C_id)
+        observables.append(qml.Identity(wires=0))
+
+    for k, C_k in z_terms.items():
+        coeffs.append(C_k)
+        observables.append(qml.PauliZ(wires=k))
+
+    for (k, l), C_kl in zz_terms.items():
         coeffs.append(C_kl)
         observables.append(qml.PauliZ(wires=k) @ qml.PauliZ(wires=l))
 

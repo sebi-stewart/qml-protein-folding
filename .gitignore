@@ -5,11 +5,20 @@
 .DS_Store
 .venv
 
-logs
-logs/*
+outputs/logs
+outputs/logs/*
 *.log
 
-*.pkl
+*.parquet
 
 *.svg
 *.png
+
+*.npz
+
+__pycache__/
+*.pyc
+
+*.cxs
+
+*.json

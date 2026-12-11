@@ -83,24 +83,33 @@ The circuit was checked against the PennyLane circuit (statevectors agree to flo
    - submit **one Sampler job per energy file** containing one PUB per depth.
 
    Each job is tagged on IBM Quantum Platform with the run tag, `file:<stem>`, `qubits:<N>` and `layers:2-4-6-8-12`, and the circuit metadata holds the depth and seeds. Job ids and everything needed for post-processing go to a local manifest, `outputs/ibm_jobs/{run_tag}.json`, which is saved after every submission.
-2. `retrieve`: checks the status of the run's jobs, downloads those that have finished, and writes one NPZ per file and depth. Run it again later to pick up jobs that were still queued, or use `--wait` to block. If the manifest is lost, `--from-ibm` finds the jobs on IBM by their tag and rebuilds everything (including the weights) from what IBM stores with each job.
+2. `retrieve`: checks the status of the run's jobs, downloads those that have finished and saves **every measured bitstring, unprocessed** (one NPZ per file and depth). Run it again later to pick up jobs that were still queued, or use `--wait` to block. If the manifest is lost, `--from-ibm` finds the jobs on IBM by their tag and rebuilds everything (including the weights) from what IBM stores with each job.
+3. `validate`: runs **locally on the saved shots**, with no IBM connection, and checks whether noise destroyed the result (`qaoa/shot_validation.py`):
+   1. **One-hot pre-check.** Each residue is a bundle of qubits, one per rotamer, and exactly one must be 1. Every shot is checked residue by residue. A shot that fails for any residue is not a real conformation (noise flipped a qubit), so it is discarded. For each residue the check records how often it was valid, had no rotamer selected, or had several selected.
+   2. **Back-calculation.** The valid shots are counted per bitstring: probability = count / number of valid shots.
+   3. **Comparison with what we should see.** The measured distribution is compared with the noise-free distribution of the same circuit and weights (simulated locally, up to `--ideal-max-qubits`, default 16), and with the uniform distribution over all valid conformations. Uniform is what is left after the pre-check once noise has scrambled the state completely. Distances are total variation distances (TVD: 0 = identical, 1 = no overlap). The verdict per seed is **signal survived** if the measured distribution is closer to the expected one than to uniform, and **signal destroyed** otherwise. Above `--ideal-max-qubits` the same test uses the target success probability: the training run's value against random guessing (targets / valid conformations).
 
-**Outputs:** `outputs/ibm_results/{file}_{layers}_layers_ibm.npz`. The distribution is stored sparsely (only bitstrings that were measured):
+**Shots files** (from `submit` with a local backend, or `retrieve`): `outputs/ibm_results/{file}_{layers}_layers_shots.npz`. Bitstrings are integers with wire 0 as the most significant bit (PennyLane's `qml.probs` index); `format(value, f"0{num_qubits}b")` gives the bitstring.
 
 | Key | Shape | Description |
 |---|---|---|
+| `shots` | `(S, N)` | Every measured bitstring, per seed, in measurement order |
 | `seeds`, `optimized_params` | `(S,)`, `(S, 2, layers)` | Seeds and weights that were run |
-| `shots`, `num_qubits` | scalar | |
-| `seed_ptr` | `(S+1,)` | Seed `s` owns entries `seed_ptr[s]:seed_ptr[s+1]` of the arrays below |
-| `bitstring_indices`, `counts`, `probabilities`, `feasible` | `(M,)` | Measured bitstrings (as integers), their counts, `counts/shots`, and whether each one is a valid one-hot state |
-| `target_indices` | `(K,)` | Low-energy target bitstrings (same ε = 1.5 window as the simulator runs) |
-| `target_probs`, `p_success` | `(S, K)`, `(S,)` | Measured probability of each target, and their sum |
-| `feasible_fraction` | `(S,)` | Fraction of shots that were valid one-hot conformations (hardware noise breaks the constraint) |
-| `postselected_target_probs`, `postselected_p_success` | `(S, K)`, `(S,)` | The same after discarding infeasible shots |
-| `simulated_target_probs` | `(S, K)` | Ideal values from the training run, for comparison |
-| `job_id`, `backend`, `run_tag` | string | |
+| `simulated_target_probs` | `(S, K)` | Target probabilities from the training run (`(0, 0)` if unknown) |
+| `num_qubits`, `layers` | scalar | |
+| `file_stem`, `energy_file`, `job_id`, `backend`, `run_tag` | string | |
 
-Use `qaoa.hardware_results.load_hardware_result(path)` and `bitstring_probabilities(result, seed_position=None, feasible_only=False)` to get `{bitstring: probability}` for one seed or pooled over all seeds.
+**Validation files** (from `validate`): `outputs/ibm_results/{file}_{layers}_layers_validation.npz`, plus `validation_summary[_{run_tag}].csv` with one row per file, depth and seed. The CSV has the valid fraction, the worst residue, success probability from all shots and from valid shots, the expected success probability, random guessing, the TVDs and the verdict.
+
+| Key | Shape | Description |
+|---|---|---|
+| `residue_ids` | `(R,)` | Residue sequence positions, in qubit order |
+| `residue_valid`, `residue_no_rotamer`, `residue_multiple_rotamers` | `(S, R)` | One-hot pre-check per residue: fraction of shots with exactly one, no, or several rotamers |
+| `valid_fraction` | `(S,)` | Fraction of shots that passed the pre-check for every residue |
+| `seed_ptr` | `(S+1,)` | Seed `s` owns entries `seed_ptr[s]:seed_ptr[s+1]` of the four arrays below |
+| `bitstrings`, `counts`, `probabilities`, `expected_probabilities` | `(M,)` | Distinct valid bitstrings, their counts, back-calculated probabilities, and noise-free probabilities (NaN if not simulated) |
+| `target_indices` | `(K,)` | Low-energy target bitstrings (ε = 1.5 window, as in the simulator runs) |
+| `target_probs`, `expected_target_probs` | `(S, K)` | Back-calculated and expected probability of each target |
 
 **Key configuration (CLI flags of `submit`):**
 
@@ -214,7 +223,7 @@ python qaoa/main.py submit \
   --run-tag bpti-hw-1
 ```
 
-Fetch the results (run it again later for jobs that were still queued, or add `--wait`):
+Fetch the shots (run it again later for jobs that were still queued, or add `--wait`):
 
 ```bash
 python qaoa/main.py retrieve --run-tag bpti-hw-1
@@ -224,6 +233,12 @@ If the local manifest is lost (or you are on another machine), recover everythin
 
 ```bash
 python qaoa/main.py retrieve --run-tag bpti-hw-1 --from-ibm
+```
+
+Validate the shots locally (one-hot pre-check, back-calculated probabilities, comparison with the noise-free result). This needs no IBM connection and can be rerun at any time:
+
+```bash
+python qaoa/main.py validate --run-tag bpti-hw-1
 ```
 
 ### Phase 2
@@ -249,7 +264,9 @@ The above run commands do not represent an exhaustive list of all available CLI 
 | `intermediates/energy_mappings/{dataset}/{n_qubits}/*.json` | Sparse Ising tensors, one file per residue segment           |
 | `outputs/npz_files/{dataset}/*_{layers}_layers.npz`         | QAOA optimised parameters (input, from simulator training)   |
 | `outputs/ibm_jobs/{run_tag}.json`                           | Manifest of submitted IBM jobs                               |
-| `outputs/ibm_results/*_{layers}_layers_ibm.npz`             | Hardware bitstring counts, probabilities and target metrics  |
+| `outputs/ibm_results/*_{layers}_layers_shots.npz`           | Every bitstring measured on IBM hardware, per seed           |
+| `outputs/ibm_results/*_{layers}_layers_validation.npz`      | Local validation: one-hot pre-check and back-calculated probabilities |
+| `outputs/ibm_results/validation_summary*.csv`               | Validation summary, one row per file, depth and seed         |
 | `outputs/dataframes/*.parquet`                              | Phase 2 results with biological energies and classifications |
 | `outputs/structural_files/best_pose_*.pdb`                  | Lowest-energy conformation found by QAOA                     |
 | `outputs/structural_files/worst_conformation_*.pdb`         | Highest-energy conformation sampled                          |
@@ -261,7 +278,7 @@ The above run commands do not represent an exhaustive list of all available CLI 
 
 - The QAOA stage processes qubit counts in descending order by default (`HIGH_TO_LOW_QUBIT_ORDER=True`). This is useful when running multiple parallel instances, as the most expensive problems are started first.
 - `START_AT_FILE_IDX` can be used to divide a file list across multiple concurrent runs without overlap.
-- Hardware noise grows quickly with circuit size. The cost Hamiltonian couples every pair of residues, so on IBM's heavy-hex layout the routed circuits are large: about 80 two-qubit gates at 5 qubits and about 1,900 at 22 qubits for p = 2 (roughly linear in p after that). Run `--dry-run` to see the transpiled sizes, and compare `feasible_fraction` and `postselected_p_success` with `simulated_target_probs` to see how much signal survives.
+- Hardware noise grows quickly with circuit size. The cost Hamiltonian couples every pair of residues, so on IBM's heavy-hex layout the routed circuits are large: for the AF-5PTI high-confidence region on IBM Torino, about 45 two-qubit gates at 5 qubits and about 1,400 at 22 qubits for p = 2, and about 265 and 9,500 for p = 12. Run `--dry-run` to see the transpiled sizes, and `validate` to see how much signal survives.
 - `outputs/ibm_jobs/*.json` manifests are matched by the `*.json` rule in `.gitignore`. They are not needed to recover results (`retrieve --from-ibm`), but keep them for a fast lookup.
 - Phase 2 shot counts scale with problem size: 10 shots for 5–6 qubits up to 400 shots for 22 qubits.
 - PyRosetta is only required for the extraction and phase 2 stages. The QAOA stage has no PyRosetta (or PennyLane) dependency and can run on systems where PyRosetta is unavailable, provided the energy mapping JSON files are already present.

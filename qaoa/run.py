@@ -10,10 +10,14 @@ Workflow:
                  Jobs are tagged and stored on IBM Quantum Platform; their ids and everything needed to
                  post-process them are written to a local manifest ({JOBS_FOLDER}/{run_tag}.json).
     2. retrieve: fetch the finished jobs from IBM (via the manifest, or via the run tag alone if the manifest
-                 is lost), convert the shots into bitstring probabilities and save one NPZ per file and depth
-                 ({OUTPUTS_FOLDER}/{file_stem}_{layers}_layers_ibm.npz, see qaoa.hardware_results).
+                 is lost) and save every measured bitstring, unprocessed, in one NPZ per file and depth
+                 ({OUTPUTS_FOLDER}/{file_stem}_{layers}_layers_shots.npz, see qaoa.hardware_shots).
+    3. validate: runs locally on the saved shots, no IBM connection needed (see qaoa.shot_validation):
+                 one-hot pre-check of every residue in every shot, back-calculation of the bitstring
+                 probabilities from the valid shots, and comparison with the noise-free result to decide
+                 whether noise destroyed the signal.
 
-Local backends ("statevector", "aer", "fake_<device>") run synchronously and are saved immediately.
+Local backends ("statevector", "aer", "fake_<device>") run synchronously and their shots are saved immediately.
 """
 
 import datetime
@@ -31,15 +35,13 @@ import utils.make_paths_absolute  # Important for file paths # noqa
 import numpy as np
 
 from qaoa.file_sourcing import find_limit_energy_files
-from qaoa.hamiltonians import compute_ising_terms
 from qaoa.hardware_circuits import bind_parameter_values, build_qaoa_circuit
-from qaoa.hardware_results import (build_result_arrays, counts_per_parameter_set, result_path,
-                                   save_hardware_result)
+from qaoa.hardware_shots import load_npz, save_shots, shots_path, shots_per_parameter_set
 from qaoa.ibm_backend import (execution_context, get_backend, get_pass_manager, get_service,
                               is_local_backend_name, make_sampler)
-from qaoa.objects import BasicParams, init_basic_params
-from qaoa.scoring import extract_lowest_energy_bitstrings
-from utils.loading_energy_mappings import load_energy_mappings
+from qaoa.problem import Problem, load_problem
+from qaoa.shot_validation import (VERDICT_SURVIVED, save_validation, validate_shots, validation_path,
+                                  write_summary_csv)
 from utils.logging_setup import setup_logging
 
 
@@ -73,6 +75,9 @@ class Constants:
 
     # Retrieval
     WAIT: bool = False  # Block until jobs finish when retrieving
+
+    # Local validation
+    IDEAL_MAX_QUBITS: int = 16  # Simulate the noise-free distribution locally up to this many qubits
 
     # Output Vars
     JOBS_FOLDER = "outputs/ibm_jobs"
@@ -113,6 +118,7 @@ ARG_TO_CONSTANT_MAP = {
     'run_tag': 'RUN_TAG',
     'dry_run': 'DRY_RUN',
     'wait': 'WAIT',
+    'ideal_max_qubits': 'IDEAL_MAX_QUBITS',
     'jobs_folder': 'JOBS_FOLDER',
     'outputs_folder': 'OUTPUTS_FOLDER',
     'logs_folder': 'LOGS_FOLDER',
@@ -135,18 +141,8 @@ def update_constants(**kwargs) -> None:
 
 
 # ----------------------------------------------------------------------------------------------------------------------
-# Problem / weight loading
+# Weight loading
 # ----------------------------------------------------------------------------------------------------------------------
-
-@dataclass
-class Problem:
-    file_path: str
-    file_stem: str
-    basic_params: BasicParams
-    z_terms: dict
-    zz_terms: dict
-    target_indices: np.ndarray
-
 
 @dataclass
 class PubSpec:
@@ -156,25 +152,6 @@ class PubSpec:
     simulated_target_probs: np.ndarray | None  # (S, K)
     params_file: str
     circuit_stats: dict = field(default_factory=dict)
-
-
-def load_problem(file_path: str, logger: logging.Logger) -> Problem:
-    one_body, two_body = load_energy_mappings(file_path)
-    basic_params = init_basic_params(one_body)
-    _, z_terms, zz_terms, num_qubits = compute_ising_terms(one_body, two_body)
-    logger.info(f"Reduced Hamiltonian built: {num_qubits} Qubits, {len(z_terms)} Z and {len(zz_terms)} ZZ terms.")
-
-    target_indices, _ = extract_lowest_energy_bitstrings(
-        one_body, two_body, logger, constants.TARGET_EPSILON, basic_params
-    )
-    return Problem(
-        file_path=file_path,
-        file_stem=pathlib.Path(file_path).stem,
-        basic_params=basic_params,
-        z_terms=z_terms,
-        zz_terms=zz_terms,
-        target_indices=np.asarray(target_indices, dtype=np.int64),
-    )
 
 
 def params_path(file_stem: str, layers: int) -> pathlib.Path:
@@ -278,36 +255,33 @@ def _job_tags(run_tag: str, problem: Problem, specs: list[PubSpec]) -> list[str]
 
 
 # ----------------------------------------------------------------------------------------------------------------------
-# Result processing (shared by local runs and IBM retrieval)
+# Saving shots (shared by local runs and IBM retrieval)
 # ----------------------------------------------------------------------------------------------------------------------
 
-def process_job_result(result, job_entry: dict, problem: Problem, run_tag: str, logger: logging.Logger) -> None:
-    shots = int(job_entry["shots"])
-    for pub_idx, pub in enumerate(job_entry["pubs"]):
-        counts_list = counts_per_parameter_set(result[pub_idx])
-        if len(counts_list) != len(pub["seeds"]):
-            raise ValueError(f"Job {job_entry['job_id']} pub {pub_idx}: {len(counts_list)} parameter sets in result, "
-                             f"{len(pub['seeds'])} seeds expected")
+def save_job_shots(result, job_entry: dict, run_tag: str, logger: logging.Logger) -> None:
+    """Saves every measured bitstring of a finished job, one shots file per QAOA depth. No analysis is done here."""
+    for pub_index, pub in enumerate(job_entry["pubs"]):
+        shots = shots_per_parameter_set(result[pub_index])
+        if shots.shape[0] != len(pub["seeds"]):
+            raise ValueError(f"Job {job_entry['job_id']} pub {pub_index}: {shots.shape[0]} parameter sets in the "
+                             f"result, {len(pub['seeds'])} seeds expected")
 
-        arrays = build_result_arrays(counts_list, shots, problem.target_indices, problem.basic_params)
-        out_path = result_path(constants.OUTPUTS_FOLDER, problem.file_stem, pub["layers"])
-        save_hardware_result(
-            out_path, arrays,
+        out_path = shots_path(constants.OUTPUTS_FOLDER, job_entry["file_stem"], pub["layers"])
+        save_shots(
+            out_path, shots,
             seeds=pub["seeds"],
             optimized_params=pub["optimized_params"],
             simulated_target_probs=pub.get("simulated_target_probs"),
+            num_qubits=job_entry["num_qubits"],
+            layers=pub["layers"],
+            file_stem=job_entry["file_stem"],
+            energy_file=job_entry["energy_file"],
             job_id=job_entry["job_id"],
             backend=job_entry["backend"],
             run_tag=run_tag,
         )
-
-        sim = pub.get("simulated_target_probs")
-        sim_msg = "" if sim is None else f" | simulated P_success {np.mean(np.sum(sim, axis=1)):.4f}"
-        logger.info(
-            f"\t{problem.file_stem} p={pub['layers']}: P_success {np.mean(arrays['p_success']):.4f}{sim_msg} | "
-            f"feasible {np.mean(arrays['feasible_fraction']):.3f} | post-selected P_success "
-            f"{np.mean(arrays['postselected_p_success']):.4f} | {len(pub['seeds'])} seeds -> {out_path}"
-        )
+        logger.info(f"\t{job_entry['file_stem']} p={pub['layers']}: saved {shots.shape[0]} seeds x "
+                    f"{shots.shape[1]} shots -> {out_path}")
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -402,7 +376,7 @@ def submit_runs() -> str:
                     continue
 
                 logger.info(f"Preparing {energy_file.name} ({qubit_count} qubits)")
-                problem = load_problem(energy_file.as_posix(), logger)
+                problem = load_problem(energy_file.as_posix(), constants.TARGET_EPSILON, logger)
                 specs, pubs = build_pubs(problem, pass_manager, logger)
                 if not pubs:
                     logger.warning(f"No saved weights found for {energy_file.stem} - nothing to submit")
@@ -431,7 +405,7 @@ def submit_runs() -> str:
                 }
 
                 if handle.is_local:
-                    process_job_result(job.result(), job_entry, problem, run_tag, logger)
+                    save_job_shots(job.result(), job_entry, run_tag, logger)
                     job_entry["status"] = "RETRIEVED"
                     logger.info(f"Local run for {problem.file_stem} finished in {time.perf_counter() - start:.2f}s")
                 else:
@@ -442,8 +416,10 @@ def submit_runs() -> str:
 
     if not constants.DRY_RUN:
         logger.info(f"Manifest written to {manifest_path(run_tag)}")
-        if not handle.is_local:
-            logger.info(f"Retrieve results later with: python qaoa/main.py retrieve --run-tag {run_tag}")
+        if handle.is_local:
+            logger.info(f"Validate the shots with: python qaoa/main.py validate --run-tag {run_tag}")
+        else:
+            logger.info(f"Retrieve the shots later with: python qaoa/main.py retrieve --run-tag {run_tag}")
     return run_tag
 
 
@@ -559,8 +535,7 @@ def retrieve_runs(run_tag: str, from_ibm: bool = False, force: bool = False) -> 
         if entry.get("shots") is None:
             entry["shots"] = int(getattr(result[0].data, "meas").num_shots)
 
-        problem = load_problem(entry["energy_file"], logger)
-        process_job_result(result, entry, problem, run_tag, logger)
+        save_job_shots(result, entry, run_tag, logger)
         entry["status"] = "RETRIEVED"
         entry["retrieved"] = datetime.datetime.now().isoformat(timespec="seconds")
         summary[entry["job_id"]] = "RETRIEVED"
@@ -568,5 +543,99 @@ def retrieve_runs(run_tag: str, from_ibm: bool = False, force: bool = False) -> 
 
     save_manifest(manifest)
     done = sum(1 for s in summary.values() if s == "RETRIEVED")
-    logger.info(f"{done}/{len(summary)} jobs of run {run_tag} retrieved. Results in {constants.OUTPUTS_FOLDER}")
+    logger.info(f"{done}/{len(summary)} jobs of run {run_tag} retrieved. Shots in {constants.OUTPUTS_FOLDER}")
+    if done:
+        logger.info(f"Validate them locally with: python qaoa/main.py validate --run-tag {run_tag}")
     return summary
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Local validation of the saved shots
+# ----------------------------------------------------------------------------------------------------------------------
+
+def find_energy_file(shot_data: dict) -> str:
+    """The energy file stored with the shots, or the same file name in SOURCE_FOLDER (e.g. on another machine)."""
+    stored_path = pathlib.Path(shot_data["energy_file"])
+    if stored_path.exists():
+        return stored_path.as_posix()
+
+    fallback = pathlib.Path(constants.SOURCE_FOLDER) / str(shot_data["num_qubits"]) / f"{shot_data['file_stem']}.json"
+    if fallback.exists():
+        return fallback.as_posix()
+
+    raise FileNotFoundError(f"Energy file for {shot_data['file_stem']} not found at {stored_path} or {fallback} "
+                            f"(use --source-folder)")
+
+
+def load_shot_files(run_tag: str | None) -> list[dict]:
+    shot_files = pathlib.Path(constants.OUTPUTS_FOLDER).glob("*_layers_shots.npz")
+
+    all_shot_data = []
+    for shot_file in shot_files:
+        shot_data = load_npz(shot_file)
+        if run_tag is None or shot_data["run_tag"] == run_tag:
+            all_shot_data.append(shot_data)
+
+    all_shot_data.sort(key=lambda data: (data["num_qubits"], data["file_stem"], data["layers"]))
+    return all_shot_data
+
+
+def format_mean(values: list[float], digits: int) -> str:
+    """Mean of the values that are not NaN, or "n/a" if there are none (e.g. nothing simulated, no valid shots)."""
+    known_values = [value for value in values if not np.isnan(value)]
+    if not known_values:
+        return "n/a"
+    return f"{np.mean(known_values):.{digits}f}"
+
+
+def log_validation(summaries: list, logger: logging.Logger) -> None:
+    first = summaries[0]
+    survived = sum(1 for s in summaries if s.verdict == VERDICT_SURVIVED)
+    worst = min(summaries, key=lambda s: s.worst_residue_valid_fraction)
+
+    logger.info(f"\t{first.file_stem} p={first.layers}: one-hot pre-check: "
+                f"{format_mean([s.valid_fraction for s in summaries], 3)} of shots valid "
+                f"(worst residue {worst.worst_residue}: {worst.worst_residue_valid_fraction:.3f})")
+    logger.info(f"\t\tP_success from valid shots {format_mean([s.p_success_valid_shots for s in summaries], 4)} | "
+                f"expected {format_mean([s.p_success_expected for s in summaries], 4)} | "
+                f"random guess {first.p_success_random_guess:.4f}")
+    logger.info(f"\t\tTVD to expected {format_mean([s.tvd_to_expected for s in summaries], 3)} | "
+                f"TVD to uniform {format_mean([s.tvd_to_uniform for s in summaries], 3)} | "
+                f"signal survived in {survived}/{len(summaries)} seeds")
+
+
+def validate_results(run_tag: str | None = None) -> list:
+    """
+    Validates every shots file in OUTPUTS_FOLDER (only those of `run_tag` if given). Runs fully locally.
+    Writes one validation NPZ per file and depth, plus a summary CSV with one row per seed.
+    """
+    logger = setup_logging(constants.LOGS_FOLDER, constants.LOGS_FILE)
+    all_shot_data = load_shot_files(run_tag)
+    if not all_shot_data:
+        logger.error(f"No shots files found in {constants.OUTPUTS_FOLDER}" + (f" for run {run_tag}" if run_tag else ""))
+        return []
+
+    problems = {}  # Each energy file is loaded once, not once per depth
+    all_summaries = []
+
+    for shot_data in all_shot_data:
+        energy_file = find_energy_file(shot_data)
+        if energy_file not in problems:
+            problems[energy_file] = load_problem(energy_file, constants.TARGET_EPSILON, logger)
+        problem = problems[energy_file]
+
+        simulate_expected = problem.basic_params.num_qubits <= constants.IDEAL_MAX_QUBITS
+        summaries, arrays = validate_shots(shot_data, problem, simulate_expected)
+
+        save_validation(validation_path(constants.OUTPUTS_FOLDER, problem.file_stem, shot_data["layers"]), arrays)
+        log_validation(summaries, logger)
+        all_summaries.extend(summaries)
+
+    summary_name = f"validation_summary_{run_tag}.csv" if run_tag else "validation_summary.csv"
+    summary_path = pathlib.Path(constants.OUTPUTS_FOLDER) / summary_name
+    write_summary_csv(summary_path, all_summaries)
+
+    survived = sum(1 for s in all_summaries if s.verdict == VERDICT_SURVIVED)
+    logger.info(f"Validated {len(all_shot_data)} shots files: signal survived in {survived}/{len(all_summaries)} "
+                f"seeds. Summary written to {summary_path}")
+    return all_summaries

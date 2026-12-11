@@ -4,6 +4,7 @@ CLI for running pre-optimised QAOA circuits on IBM quantum hardware.
     python qaoa/main.py save-account --token <API key> [--instance <CRN>]
     python qaoa/main.py submit   --backend least_busy --shots 4096 --run-tag bpti-hw-1
     python qaoa/main.py retrieve --run-tag bpti-hw-1 [--wait] [--from-ibm]
+    python qaoa/main.py validate --run-tag bpti-hw-1          (local, no IBM connection needed)
 """
 
 import argparse
@@ -11,7 +12,7 @@ import os, sys
 sys.path.append(os.getcwd())  # Ensures import work fine when running from the root directory of the project
 import utils.make_paths_absolute  # Important for file paths # noqa
 
-from qaoa.run import constants, update_constants, submit_runs, retrieve_runs
+from qaoa.run import constants, update_constants, submit_runs, retrieve_runs, validate_results
 
 
 def str_to_bool(value: str) -> bool:
@@ -33,7 +34,7 @@ def add_account_args(parser):
 
 def add_output_args(parser):
     parser.add_argument('--jobs-folder', type=str, default=constants.JOBS_FOLDER, help=f'Folder for job manifests (default: {constants.JOBS_FOLDER})')
-    parser.add_argument('--outputs-folder', type=str, default=constants.OUTPUTS_FOLDER, help=f'Folder for result NPZ files (default: {constants.OUTPUTS_FOLDER})')
+    parser.add_argument('--outputs-folder', type=str, default=constants.OUTPUTS_FOLDER, help=f'Folder for shots and validation files (default: {constants.OUTPUTS_FOLDER})')
     parser.add_argument('--logs-folder', type=str, default=constants.LOGS_FOLDER, help=f'Output folder for logs (default: {constants.LOGS_FOLDER})')
     parser.add_argument('--logs-file', type=str, default=constants.LOGS_FILE, help=f'Name for log file (default: {constants.LOGS_FILE})')
 
@@ -71,7 +72,7 @@ if __name__ == "__main__":
     add_output_args(p_submit)
 
     # ---- retrieve ----
-    p_retrieve = subparsers.add_parser('retrieve', help='Fetch finished jobs from IBM and save bitstring probabilities')
+    p_retrieve = subparsers.add_parser('retrieve', help='Fetch finished jobs from IBM and save the measured bitstrings')
     p_retrieve.add_argument('--run-tag', type=str, required=True, help='Run tag used at submission')
     p_retrieve.add_argument('--wait', action='store_true', default=None, help='Block until all jobs have finished')
     p_retrieve.add_argument('--from-ibm', action='store_true', help='Ignore the local manifest and find the jobs on IBM by their tag')
@@ -80,6 +81,17 @@ if __name__ == "__main__":
     p_retrieve.add_argument('--params-folder', type=str, default=constants.PARAMS_FOLDER, help='Weights folder (used with --from-ibm for the simulated reference values)')
     add_account_args(p_retrieve)
     add_output_args(p_retrieve)
+
+    # ---- validate ----
+    p_validate = subparsers.add_parser('validate', help='Locally validate saved shots: one-hot pre-check, back-calculated '
+                                                        'probabilities and comparison with the noise-free result')
+    p_validate.add_argument('--run-tag', type=str, default=None, help='Only validate shots of this run (default: every shots file)')
+    p_validate.add_argument('--source-folder', type=str, default=constants.SOURCE_FOLDER, help='Energy mapping folder, used if the path stored with the shots does not exist')
+    p_validate.add_argument('--target-epsilon', type=float, default=constants.TARGET_EPSILON, help=f'Energy window for target bitstrings (default: {constants.TARGET_EPSILON})')
+    p_validate.add_argument('--ideal-max-qubits', type=int, default=constants.IDEAL_MAX_QUBITS, help=f'Simulate the noise-free distribution locally up to this many qubits; above it the training run\'s target probabilities are used (default: {constants.IDEAL_MAX_QUBITS})')
+    p_validate.add_argument('--outputs-folder', type=str, default=constants.OUTPUTS_FOLDER, help=f'Folder with the shots files; validation files are written here too (default: {constants.OUTPUTS_FOLDER})')
+    p_validate.add_argument('--logs-folder', type=str, default=constants.LOGS_FOLDER, help=f'Output folder for logs (default: {constants.LOGS_FOLDER})')
+    p_validate.add_argument('--logs-file', type=str, default=constants.LOGS_FILE, help=f'Name for log file (default: {constants.LOGS_FILE})')
 
     args = vars(parser.parse_args())
     command = args.pop("command")
@@ -96,3 +108,7 @@ if __name__ == "__main__":
         force = args.pop("force")
         update_constants(**args)
         retrieve_runs(constants.RUN_TAG, from_ibm=from_ibm, force=force)
+    elif command == "validate":
+        run_tag = args.pop("run_tag")
+        update_constants(**args)
+        validate_results(run_tag)
